@@ -1,0 +1,22 @@
+[project]
+name = "msa"
+version = "0.1.0"
+description = "Memory Sparse Attention — sub-quadratic attention with a learned latent memory bank"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Abhishek Shekhar" }]
+dependencies = [
+    "torch>=2.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+]
+
+[tool.setuptools.packages.find]
+include = ["msa*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
