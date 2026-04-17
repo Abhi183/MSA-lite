@@ -121,6 +121,24 @@ scripts/
 └── benchmark.py
 ```
 
+## Credits
+
+The idea of a latent-memory-augmented attention framework targeting very long
+contexts is inspired by **EverMind-AI/MSA**
+(https://github.com/EverMind-AI/MSA), which explores a similar design space
+at research scale. This repository is an independent, from-scratch PyTorch
+prototype focused on a small, tested, end-to-end trainable implementation of
+the chunked local + latent-memory pattern, with measurable speedups over
+vanilla multi-head attention at long sequence lengths. It is not a port or
+fork of EverMind-AI/MSA and does not reproduce its results; see that
+project for the full research framing.
+
+Additional influences:
+- **Longformer** (Beltagy et al.) — sliding-window + global attention
+- **Perceiver IO** (Jaegle et al.) — latent cross-attention
+- **Memorizing Transformer** (Wu et al.) — memory-augmented LM
+- **Compressive Transformer** (Rae et al.) — compressive memory reads
+
 ## License
 
 MIT
