@@ -83,6 +83,35 @@ At short sequences the memory cross-attention and chunking overhead dominates
 and MSA is slower. Past ~512 tokens MSA wins, and the gap grows because full
 self-attention is O(N²) while MSA is O(N·(W+K)).
 
+## Visualize
+
+A Streamlit dashboard ships under `msa/viz/` for inspecting attention
+patterns, training a tiny MSA Transformer live on selective-copy, and
+benchmarking against full self-attention.
+
+```bash
+pip install -e ".[viz]"
+python -m msa.viz                # opens http://localhost:8501
+# equivalent: streamlit run msa/viz/app.py
+```
+
+What you can see:
+- **Attention patterns** — banded local-window heatmap, memory cross-attention
+  heatmap (N × K), per-token gate values
+- **Live training** — selective-copy loss / non-blank accuracy as the model trains
+- **Speed benchmark** — MSA vs `nn.MultiheadAttention` across sequence lengths
+- **Memory bank** — the K × d_model parameter slots and their per-slot L2 norm
+
+The dashboard reads weights through a new `return_weights=True` argument on
+`MemorySparseAttention.forward`, which returns an `MSAWeights` namedtuple
+alongside the output. The default forward signature is unchanged, so this is
+purely additive for downstream users.
+
+```python
+out, w = attn(x, return_weights=True)
+# w.local: (B, H, N, N) banded   w.memory: (B, H, N, K)   w.gate: (B, N, 1)
+```
+
 ## Tests
 
 ```bash
@@ -107,13 +136,17 @@ Covers:
 
 ```
 msa/
-├── attention.py          # MemorySparseAttention + MSAConfig
+├── attention.py          # MemorySparseAttention + MSAConfig + MSAWeights
 ├── layers.py             # MSABlock, MSATransformer
-└── benchmarks/
-    ├── selective_copy.py
-    └── needle_haystack.py
+├── benchmarks/
+│   ├── selective_copy.py
+│   └── needle_haystack.py
+└── viz/                  # optional Streamlit dashboard ([viz] extra)
+    ├── app.py
+    └── utils.py
 tests/
 ├── test_attention.py
+├── test_inspect.py       # tests for return_weights inspection path
 ├── test_layers.py
 └── test_benchmarks.py
 scripts/

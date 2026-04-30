@@ -14,6 +14,15 @@ dependencies = [
 dev = [
     "pytest>=7.4",
 ]
+viz = [
+    "streamlit>=1.30",
+    # torch wheels < 2.3 were built against numpy 1.x; pin to 1.x to avoid
+    # the "Numpy is not available" error when calling .numpy() on torch tensors.
+    # If you have torch >= 2.3, you can lift this upper bound safely.
+    "numpy>=1.26,<2.0",
+    "pandas>=2.0,<2.2",
+    "altair>=5.0",
+]
 
 [tool.setuptools.packages.find]
 include = ["msa*"]

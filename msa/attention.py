@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
@@ -27,6 +28,21 @@ class MSAConfig:
     local_window: int = 128
     dropout: float = 0.0
     memory_read_gate: bool = True
+
+
+class MSAWeights(NamedTuple):
+    """Attention weights captured during a forward pass for inspection.
+
+    Shapes assume a single forward call on input (B, N, D):
+      - local: (B, H, N, N) sparse banded matrix; non-window entries are zero.
+      - memory: (B, H, N, K) cross-attn from input tokens to memory slots.
+      - gate:   (B, N, 1) sigmoid mix between local (0) and memory (1).
+                None if MSAConfig.memory_read_gate is False.
+    """
+
+    local: torch.Tensor
+    memory: torch.Tensor
+    gate: torch.Tensor | None
 
 
 def _scaled_dot_product(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
@@ -59,6 +75,31 @@ def local_window_mask(seq_len: int, window: int, device: torch.device) -> torch.
     idx = torch.arange(seq_len, device=device)
     diff = (idx[:, None] - idx[None, :]).abs()
     return diff <= window
+
+
+def _scatter_chunked_weights(attn: torch.Tensor, n: int, w: int, num_chunks: int
+                             ) -> torch.Tensor:
+    """Reconstruct a sparse banded (B, H, N, N) attention matrix from chunked weights.
+
+    ``attn`` has shape (B, H, C, W, 3W). For each chunk ``c``, queries are at
+    absolute positions [c*W, (c+1)*W) and keys span [(c-1)*W, (c+2)*W). Out-of-
+    range key columns at the sequence boundaries are dropped. Cost is O(N*W),
+    same as the chunked attention itself.
+    """
+    b, h, c, q_w, k_w = attn.shape
+    assert c == num_chunks and q_w == w and k_w == 3 * w
+    n_pad = c * w
+    out = attn.new_zeros(b, h, n_pad, n_pad)
+    for ci in range(c):
+        q_start = ci * w
+        k_start = (ci - 1) * w
+        # Crop the 3W key axis to valid [k_start, k_start+3w) ∩ [0, n_pad)
+        k_lo = max(k_start, 0)
+        k_hi = min(k_start + 3 * w, n_pad)
+        col_lo = k_lo - k_start
+        col_hi = k_hi - k_start
+        out[:, :, q_start:q_start + w, k_lo:k_hi] = attn[:, :, ci, :, col_lo:col_hi]
+    return out[:, :, :n, :n]
 
 
 class MemorySparseAttention(nn.Module):
@@ -101,12 +142,17 @@ class MemorySparseAttention(nn.Module):
         else:
             self.gate = None
 
-    def _local_attention(self, x: torch.Tensor) -> torch.Tensor:
+    def _local_attention(self, x: torch.Tensor, return_weights: bool = False
+                         ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Chunked local attention: O(N * W) memory and compute.
 
         Sequence is split into chunks of size W. Each chunk attends to itself
         plus one chunk on each side, giving an effective window of ~W without
         ever materializing an N x N score matrix.
+
+        When ``return_weights=True`` also returns a sparse banded (B, H, N, N)
+        attention matrix reconstructed from the chunked weights, for inspection.
+        Cost is only paid when explicitly requested.
         """
         b, n, d = x.shape
         h = self.config.n_heads
@@ -160,9 +206,14 @@ class MemorySparseAttention(nn.Module):
         out = out_c.reshape(b, h, n_pad, -1)
         if pad:
             out = out[:, :, :n, :]
-        return _merge_heads(out)
 
-    def _memory_cross_attention(self, x: torch.Tensor) -> torch.Tensor:
+        weights = None
+        if return_weights:
+            weights = _scatter_chunked_weights(attn, n, w, num_chunks)
+        return _merge_heads(out), weights
+
+    def _memory_cross_attention(self, x: torch.Tensor, return_weights: bool = False
+                                ) -> tuple[torch.Tensor, torch.Tensor | None]:
         b, n, d = x.shape
         h = self.config.n_heads
         # Each input token reads from memory (cross-attend x -> memory)
@@ -170,8 +221,17 @@ class MemorySparseAttention(nn.Module):
         mem = self.memory.unsqueeze(0).expand(b, -1, -1)   # (B, K, D)
         k = _split_heads(self.mem_to_k(mem), h)             # (B, H, K, Dh)
         v = _split_heads(self.mem_to_v(mem), h)
+
+        if return_weights:
+            scale = 1.0 / math.sqrt(q.size(-1))
+            scores = torch.matmul(q, k.transpose(-1, -2)) * scale
+            attn = F.softmax(scores, dim=-1)
+            if self.config.dropout > 0:
+                attn = F.dropout(attn, p=self.config.dropout)
+            out = torch.matmul(attn, v)
+            return _merge_heads(out), attn
         out = _scaled_dot_product(q, k, v, dropout_p=self.config.dropout)
-        return _merge_heads(out)
+        return _merge_heads(out), None
 
     def _refresh_memory(self, x: torch.Tensor) -> None:
         """Write pass: memory attends to input to refresh its contents in-place-ish.
@@ -195,18 +255,31 @@ class MemorySparseAttention(nn.Module):
         with torch.no_grad():
             self.memory.data = 0.99 * self.memory.data + 0.01 * delta.detach()
 
-    def forward(self, x: torch.Tensor, update_memory: bool = True) -> torch.Tensor:
-        """x: (B, N, D) -> (B, N, D)."""
-        local_out = self._local_attention(x)
-        mem_out = self._memory_cross_attention(x)
+    def forward(self, x: torch.Tensor, update_memory: bool = True,
+                return_weights: bool = False
+                ) -> torch.Tensor | tuple[torch.Tensor, MSAWeights]:
+        """x: (B, N, D) -> (B, N, D).
 
+        With ``return_weights=True``, also returns an ``MSAWeights`` capturing
+        the local-window attention, memory cross-attention, and gate values
+        used in this forward pass — for visualization and analysis. Memory is
+        not refreshed in this path so the inspection is side-effect free.
+        """
+        local_out, local_w = self._local_attention(x, return_weights=return_weights)
+        mem_out, mem_w = self._memory_cross_attention(x, return_weights=return_weights)
+
+        gate_val: torch.Tensor | None = None
         if self.gate is not None:
             g = torch.sigmoid(self.gate(x))       # (B, N, 1)
             fused = g * mem_out + (1 - g) * local_out
+            gate_val = g
         else:
             fused = local_out + mem_out
 
-        if update_memory and self.training:
+        if update_memory and self.training and not return_weights:
             self._refresh_memory(x)
 
-        return self.dropout(self.out_proj(fused))
+        out = self.dropout(self.out_proj(fused))
+        if return_weights:
+            return out, MSAWeights(local=local_w, memory=mem_w, gate=gate_val)
+        return out
